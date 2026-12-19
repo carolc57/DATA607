@@ -1,0 +1,1154 @@
+---
+title: "Data 607 Final Project"
+subtitle: "Study of Hotel Booking Cancellations"
+author: "Carol Campbell"
+format: html
+editor: visual
+---
+
+## HOTEL BOOKING CANCELLATIONS: LEAD TIME, HOTEL TYPE, MARKET SEGMENT, DEPOSIT TYPE, SEASONALITY AND WEATHER
+
+### Research question:
+
+How do lead time, hotel type, market segment, deposit type, seasonality and weather conditions relate to hotel booking cancellation patterns, and which factors show the strongest associations with cancellation behavior?
+
+#### Data sources
+
+1.  Hotel Booking Demand (Antonio, Almeida & Nunes, 2019), Kaggle
+
+```         
+<https://www.kaggle.com/datasets/jessemostipak/hotel-booking-demand>
+
+(119,390 rows x 32 columns; loaded from a copy on GitHub)
+```
+
+2.  Open-Meteo Historical Weather API (daily weather at each hotel location)
+
+```         
+<https://archive-api.open-meteo.com/v1/archive>
+```
+
+3.  Nager.Date Public Holiday API (Portuguese public holidays) <https://date.nager.at/api/v3/PublicHolidays/%7Byear%7D/PT>
+
+## Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+
+# Install packages if needed
+packages <- c(
+  "tidyverse",
+  "lubridate",
+  "httr2",
+  "jsonlite",
+  "broom",
+  "car",
+  "pROC",
+  "rsample",
+  "yardstick",
+  "effectsize",
+  "patchwork",
+  "forcats",
+  "splines",
+  "janitor",
+  "scales"
+)
+
+# Install missing packages
+new_packages <- packages[
+  !packages %in% installed.packages()[, "Package"]
+]
+
+if (length(new_packages) > 0) {
+  install.packages(new_packages)
+}
+
+# Load packages
+invisible(lapply(packages, library, character.only = TRUE))
+
+# Create project folders
+dir.create("data", showWarnings = FALSE)
+dir.create("output", showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
+
+set.seed(5486)    # for statistical operations
+```
+
+# DATA ACQUISITION AND EXPLORATORY DATA ANALYSIS
+
+## Load the Kaggle booking data
+
+```{r load dataset}
+
+raw <-  read_csv(
+  "https://raw.githubusercontent.com/carolc57/DATA607/refs/heads/main/hotel_bookings.csv")
+
+cat("Rows:", nrow(raw), " Columns:", ncol(raw), "\n") 
+
+
+```
+
+Each row represents one booking for a City Hotel or Resort Hotel in Portugal, with arrivals from July 2015 through August 2017. Variables cover timing, party composition, stay duration, channel, deposit, booking history, room assignment, price (`adr`), requests, and final status. The most appropriate supervised-learning target is `is_canceled`, enabling a binary classification model for cancellation risk. Alternative targets include `adr` for regression and `hotel` or `customer_type` for classification, although these are less operationally useful.
+
+## Clean and prepare booking set
+
+```{r clean dataset}
+
+cleaned <- raw %>%
+  mutate(
+    children = coalesce(children, 0),          # Fill missing children values
+    country = coalesce(country, "Unknown"),    # Fill missing country values  
+    agent_missing = as.integer(is.na(agent)), # Create missingness indicators BEFORE replacing missing values
+    company_missing = as.integer(is.na(company)),
+    agent = factor(                           # Convert IDs to character before replacing missing values
+      coalesce(as.character(agent), "0")
+    ),
+      company = factor(
+      coalesce(as.character(company), "0")
+    ),
+    total_guests = adults + children + babies      # Calculate total guests
+  ) %>%
+  # Remove implausible observations
+  filter(
+    !is.na(total_guests),
+    total_guests > 0,
+    is.na(adr) | (adr >= 0 & adr <= 5000)
+  )
+
+
+
+```
+
+## Retrieve historical weather from Open-Meteo
+
+Open-Meteo provides historical daily weather observations, including mean temperature, precipitation and maximum wind speed. Weather is retrieved for one representative location per hotel:
+
+| Hotel        | Weather location     | Latitude | Longitude |
+|--------------|----------------------|----------|-----------|
+| City Hotel   | Lisbon               | 38.7223  | -9.1393   |
+| Resort Hotel | Faro (Algarve proxy) | 37.0194  | -7.9304   |
+
+### Define the locations
+
+```{r get weather}
+
+library(dplyr)
+library(lubridate)
+
+cleaned <- cleaned %>%
+  mutate(
+    arrival_date = make_date(
+      year = as.integer(arrival_date_year),
+      month = match(arrival_date_month, month.name),
+      day = as.integer(arrival_date_day_of_month)
+    )
+  )
+
+locations <- tibble(
+  hotel = c("City Hotel", "Resort Hotel"),
+  weather_location = c("Lisbon", "Faro"),
+  latitude = c(38.7223, 37.0194),
+  longitude = c(-9.1393, -7.9304)
+)
+
+start_date <- min(cleaned$arrival_date, na.rm = TRUE)
+end_date <- max(cleaned$arrival_date, na.rm = TRUE)
+
+```
+
+### Create a season variable
+
+```{r season variable}
+
+library(dplyr)
+library(lubridate)
+
+cleaned <- cleaned %>%
+  mutate(
+    season = case_when(
+      month(arrival_date) %in% c(12, 1, 2) ~ "Winter",
+      month(arrival_date) %in% c(3, 4, 5) ~ "Spring",
+      month(arrival_date) %in% c(6, 7, 8) ~ "Summer",
+      month(arrival_date) %in% c(9, 10, 11) ~ "Autumn",
+      TRUE ~ NA_character_
+    ),
+    season = factor(
+      season,
+      levels = c("Winter", "Spring", "Summer", "Autumn")
+    )
+  )
+
+```
+
+### Create a weather retrieval function (AI assisted)
+
+```{r weather function}
+get_weather <- function(latitude, longitude,
+                        start_date, end_date,
+                        location_name) {
+
+  response <- request(
+    "https://archive-api.open-meteo.com/v1/archive"
+  ) %>%
+    req_url_query(
+      latitude = latitude,
+      longitude = longitude,
+      start_date = as.character(start_date),
+      end_date = as.character(end_date),
+      daily = paste(
+        "temperature_2m_mean",
+        "precipitation_sum",
+        "wind_speed_10m_max",
+        "weather_code",
+        sep = ","
+      ),
+      timezone = "Europe/Lisbon"
+    ) %>%
+    req_perform()
+
+  result <- resp_body_json(response, simplifyVector = TRUE)
+
+  as_tibble(result$daily) %>%
+    transmute(
+      arrival_date = as.Date(time),
+      temperature = temperature_2m_mean,
+      precipitation = precipitation_sum,
+      wind_speed = wind_speed_10m_max,
+      weather_code = weather_code,
+      weather_location = location_name
+    )
+}
+
+```
+
+### Get weather for both locations
+
+```{r weather by location}
+
+library(httr2)
+
+weather_data <- purrr::map2_dfr(
+  seq_len(nrow(locations)),
+  locations$weather_location,
+  function(i, location_name) {
+
+    get_weather(
+      latitude = locations$latitude[i],
+      longitude = locations$longitude[i],
+      start_date = start_date,
+      end_date = end_date,
+      location_name = location_name
+    )
+  }
+)
+
+# Inspect weather data
+head(weather_data)
+
+# Save weather data
+write_csv(weather_data, "data/weather_data.csv")
+
+
+```
+
+## Retrieve public holidays from Nager.Date
+
+The current Nager.Date API v3 endpoint uses the country code followed by the year. Nager.Date API V3 was chosen over V4 because it was best suited for historical data. I will retrieve Portuguese public holidays for every year in the booking dataset.
+
+### Create holiday retrieval function (AI assisted)
+
+```{r holiday function}
+
+get_holidays <- function(year) {
+
+  url <- paste0(
+    "https://date.nager.at/api/v3/PublicHolidays/",
+    year,
+    "/PT"
+  )
+
+  response <- request(url) %>%
+    req_error(is_error = function(resp) FALSE) %>%
+    req_perform()
+
+  if (resp_status(response) != 200) {
+    stop(
+      paste(
+        "Holiday API error for year", year,
+        "- HTTP", resp_status(response),
+        resp_body_string(response)
+      )
+    )
+  }
+
+  holiday_json <- resp_body_json(
+    response,
+    simplifyVector = TRUE
+  )
+
+  as_tibble(holiday_json) %>%
+    select(
+      date,
+      localName,
+      global,
+      types
+    ) %>%
+    mutate(date = as.Date(date))
+}
+```
+
+### Obtain holidays for the study period
+
+```{r holidays}
+
+years <- seq(
+  year(start_date),
+  year(end_date)
+)
+
+holiday_data <- purrr::map_dfr(
+  years,
+  get_holidays
+)
+
+# Keep nationwide public holidays
+holiday_data <- holiday_data %>%
+  filter(
+    global == TRUE,
+    purrr::map_lgl(
+      types,
+      ~ "Public" %in% .x
+    )
+  )
+
+# Summarize holidays by date to prevent duplicate joins
+holiday_daily <- holiday_data %>%
+  group_by(date) %>%
+  summarise(
+    is_holiday = 1L,
+    holiday_name = paste(
+      unique(localName),
+      collapse = "; "
+    ),
+    .groups = "drop"
+  )
+
+
+# Number of nationwide public holidays retrieved
+nrow(holiday_daily)
+
+# Display the first 10 holidays
+head(holiday_daily, 10)
+
+# Check the date range
+range(holiday_daily$date)
+
+write_csv(holiday_daily, "data/holiday_data.csv")
+```
+
+## Merge the three datasets
+
+```{r merge datasets}
+# Assign representative weather locations
+cleaned <- cleaned %>%
+  mutate(
+    weather_location = case_when(
+      hotel == "City Hotel" ~ "Lisbon",
+      hotel == "Resort Hotel" ~ "Faro",
+      TRUE ~ NA_character_
+    )
+  )
+
+# Join weather observations
+analysis_data <- cleaned %>%
+  left_join(
+    weather_data,
+    by = c("arrival_date", "weather_location")
+  ) %>%
+
+  # Join public holidays
+  left_join(
+    holiday_daily,
+    by = c("arrival_date" = "date")
+  ) %>%
+
+  # Create holiday indicator
+  mutate(
+    is_holiday = replace_na(is_holiday, 0L),
+    holiday_status = factor(
+      if_else(is_holiday == 1, "Holiday", "Non-Holiday")
+    )
+  )
+
+```
+
+```{r merge validation}
+
+# Check dimensions
+dim(analysis_data)
+
+# Check weather coverage
+analysis_data %>%
+  summarise(
+    total_records = n(),
+    missing_temperature = sum(is.na(temperature)),
+    missing_precipitation = sum(is.na(precipitation)),
+    missing_wind = sum(is.na(wind_speed)),
+    holiday_bookings = sum(is_holiday)
+  )
+
+# Check weather coverage by hotel
+analysis_data %>%
+  group_by(hotel) %>%
+  summarise(
+    bookings = n(),
+    missing_weather = sum(is.na(temperature)),
+    weather_coverage = mean(!is.na(temperature)) * 100,
+    .groups = "drop"
+  )
+
+# Save integrated dataset
+write_csv(analysis_data, "data/hotel_bookings_integrated.csv")
+
+```
+
+Note: These are weather conditions on arrival dates, not necessarily weather forecasts available when customers made their bookings. Therefore, we treat weather relationships as observational associations, not causal effects.
+
+## Exploratory data analysis (EDA)
+
+```{r EDA}
+
+cancellation_summary <- analysis_data %>%
+  group_by(is_canceled) %>%
+  summarise(
+    bookings = n(),
+    percentage = n() / nrow(analysis_data) * 100,
+    .groups = "drop"
+  )
+
+print(cancellation_summary)
+```
+
+```{r plot cancel}
+
+ggplot(cancellation_summary,
+       aes(x = factor(is_canceled), y = percentage,
+           fill = factor(is_canceled))) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", percentage)),
+    vjust = -0.5,
+    fontface = "bold"
+  ) +
+  scale_fill_manual(
+    values = c("0" = "brown", "1" = "pink"),
+    labels = c("Not Canceled", "Canceled")
+  ) +
+  scale_x_discrete(labels = c("0" = "Not Canceled", "1" = "Canceled")) +
+  labs(
+    title = "Distribution of Hotel Booking Cancellations",
+    x = "Booking Status",
+    y = "Percentage of Bookings",
+    fill = "Status"
+  ) +
+  theme_minimal()
+
+```
+
+## Cancellation rates by lead time
+
+Bookings are grouped into five lead-time categories to compare cancellation rates.
+
+```{r lead-time}
+
+library(dplyr)
+library(ggplot2)
+
+# Create lead-time bands
+cleaned <- cleaned %>%
+  mutate(
+    lead_time_band = cut(
+      lead_time,
+      breaks = c(-1, 7, 30, 90, 180, Inf),
+      labels = c(
+        "0-7 days",
+        "8-30 days",
+        "31-90 days",
+        "91-180 days",
+        "181+ days"
+      ),
+      right = TRUE
+    )
+  )
+
+# Calculate cancellation rates and booking counts
+lead_time_summary <- cleaned %>%
+  group_by(lead_time_band) %>%
+  summarise(
+    total_bookings = n(),
+    cancellations = sum(is_canceled, na.rm = TRUE),
+    cancellation_rate = mean(is_canceled, na.rm = TRUE) * 100,
+    .groups = "drop"
+  )
+
+# Display results
+print(lead_time_summary)
+
+
+```
+
+```{r cancel rates}
+
+library(ggplot2)
+
+ggplot(
+  lead_time_summary,
+  aes(x = lead_time_band, y = cancellation_rate)
+) +
+  geom_col(fill = "orange") +
+  labs(
+    title = "Booking Cancellation Rates by Lead Time",
+    x = "Booking Lead Time",
+    y = "Cancellation Rate (%)"
+  ) +
+  theme_minimal()
+
+```
+
+### Cancellation patterns across customer and booking characteristics
+
+```{r}
+
+# Create lead-time categories in analysis_data
+analysis_data <- analysis_data %>%
+  mutate(
+    lead_time_band = cut(
+      lead_time,
+      breaks = c(-1, 7, 30, 90, 180, Inf),
+      labels = c(
+        "0-7 days",
+        "8-30 days",
+        "31-90 days",
+        "91-180 days",
+        "181+ days"
+      ),
+      right = TRUE
+    )
+  )
+```
+
+Compare cancellation rates across the five booking characteristics:
+
+```{r run for each}
+
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(forcats)
+library(scales)
+
+# Prepare cancellation rates for all five predictors
+cancellation_comparison <- analysis_data %>%
+  select(
+    is_canceled,
+    hotel,
+    market_segment,
+    deposit_type,
+    season,
+    lead_time_band
+  ) %>%
+  pivot_longer(
+    cols = c(
+      hotel,
+      market_segment,
+      deposit_type,
+      season,
+      lead_time_band
+    ),
+    names_to = "predictor",
+    values_to = "category"
+  ) %>%
+  filter(!is.na(category)) %>%
+  group_by(predictor, category) %>%
+  summarise(
+    bookings = n(),
+    cancellation_rate = mean(is_canceled, na.rm = TRUE) * 100,
+    .groups = "drop"
+  ) %>%
+ mutate(
+  predictor = dplyr::recode(
+    predictor,
+    "hotel" = "Hotel Type",
+    "market_segment" = "Market Segment",
+    "deposit_type" = "Deposit Type",
+    "season" = "Season",
+    "lead_time_band" = "Lead-Time Band"
+  )
+)
+  
+   
+# Create combined visualization
+ggplot(
+  cancellation_comparison,
+  aes(
+    x = cancellation_rate,
+    y = fct_reorder(category, cancellation_rate),
+    fill = cancellation_rate
+  )
+) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", cancellation_rate)),
+    hjust = -0.15,
+    size = 3
+  ) +
+  facet_wrap(
+    ~ predictor,
+    scales = "free_y",
+    ncol = 2
+  ) +
+  scale_fill_gradient(
+    low = "#93C5FD",
+    high = "#1D4ED8"
+  ) +
+  scale_x_continuous(
+    limits = c(0, 115),
+    breaks = seq(0, 100, 20),
+    labels = label_number(suffix = "%")
+  ) +
+  labs(
+    title = "Hotel Booking Cancellation Patterns",
+    subtitle = "Cancellation rates across five booking characteristics",
+    x = "Cancellation Rate (%)",
+    y = NULL,
+    fill = "Cancellation Rate"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 16
+    ),
+    plot.subtitle = element_text(size = 10),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    legend.position = "none",
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.y = element_text(size = 9)
+  )
+
+```
+
+| Panel          | Categories compared                    |
+|----------------|----------------------------------------|
+| Hotel Type     | City Hotel, Resort Hotel               |
+| Market Segment | Online TA, Offline TA/TO, Direct, etc. |
+| Deposit Type   | No Deposit, Non Refund, Refundable     |
+| Season         | Winter, Spring, Summer, Autumn         |
+| Lead-Time Band | Five lead-time categories              |
+
+The graphic shows that hotel booking cancellations vary considerably across booking characteristics. Deposit type exhibits the strongest differences, with non-refundable bookings having an exceptionally high cancellation rate (99.4%), compared with 28.4% for no-deposit bookings and 22.2% for refundable bookings. Lead time also shows a clear pattern: bookings made more than 180 days in advance have a 57.0% cancellation rate, compared with just 9.6% for bookings made within seven days. City hotels experience higher cancellations (41.8%) than resort hotels (27.8%). Cancellation rates vary less across seasons, ranging from 33.1% in winter to 38.8% in summer. Overall, deposit type, lead time, and market segment appear to show substantial differences in cancellation behavior, suggesting that booking conditions and customer characteristics are important areas for further investigation.
+
+### Monthly Booking volume and cancellation rates
+
+```{r monthly vol and cncl}
+
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(patchwork)
+library(scales)
+
+# ---- Monthly summary --------------------------------------------------------
+# Jul/Aug appear in 3 years (2015-2017), other months in 2, so volumes are
+# averaged per year to keep months comparable.
+monthly_summary <- analysis_data %>%
+  mutate(
+    arrival_year  = year(arrival_date),
+    arrival_month = factor(month.abb[month(arrival_date)], levels = month.abb)
+  ) %>%
+  group_by(arrival_month) %>%
+  summarise(
+    n_years           = n_distinct(arrival_year),
+    avg_bookings      = n() / n_years / 1000,                   # thousands
+    cancellation_rate = mean(is_canceled, na.rm = TRUE) * 100,
+    avg_lead_time     = mean(lead_time, na.rm = TRUE),
+    avg_adr           = mean(adr[is_canceled == 0], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ---- Shared dashboard theme -------------------------------------------------
+theme_dashboard <- theme_minimal(base_size = 11) +
+  theme(
+    panel.background = element_rect(fill = "#EAEAF2", colour = NA),
+    panel.grid.major = element_line(colour = "white", linetype = "dashed",
+                                    linewidth = 0.4),
+    panel.grid.minor = element_blank(),
+    plot.title       = element_text(hjust = 0.5, size = 12),
+    axis.title.x     = element_blank(),
+    axis.text.x      = element_text(angle = 45, hjust = 1)
+  )
+
+# ---- Panel 1: Booking volume (line, blue circles) ---------------------------
+p_volume <- ggplot(monthly_summary,
+                   aes(arrival_month, avg_bookings, group = 1)) +
+  geom_line(colour = "#4682B4", linewidth = 0.9) +
+  geom_point(colour = "#4682B4", size = 2.5) +
+  labs(title = "Bookings (thousands)", y = "Avg. bookings per month (k)") +
+  theme_dashboard
+
+# ---- Panel 2: Cancellation rate (line, orange squares) ----------------------
+p_cancel <- ggplot(monthly_summary,
+                   aes(arrival_month, cancellation_rate, group = 1)) +
+  geom_line(colour = "#FF8C00", linewidth = 0.9) +
+  geom_point(colour = "#FF8C00", shape = 15, size = 2.8) +
+  scale_y_continuous(labels = label_number(suffix = "%")) +
+  labs(title = "Cancellation Rate (%)", y = "Bookings canceled") +
+  theme_dashboard
+
+# ---- Panel 3: Average lead time (green bars) --------------------------------
+p_lead <- ggplot(monthly_summary,
+                 aes(arrival_month, avg_lead_time)) +
+  geom_col(fill = "#2E8B57", alpha = 0.85, width = 0.75) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(title = "Average Lead Time (days)", y = "Days") +
+  theme_dashboard
+
+# ---- Panel 4: Average daily rate (red line with shaded area) ----------------
+p_adr <- ggplot(monthly_summary,
+                aes(arrival_month, avg_adr, group = 1)) +
+  geom_area(fill = "#FF6347", alpha = 0.2) +
+  geom_line(colour = "#FF6347", linewidth = 0.9) +
+  scale_y_continuous(labels = label_dollar(prefix = "€"),
+                     limits = c(0, NA)) +
+  labs(title = "Average Daily Rate (€)", y = "€ per night") +
+  theme_dashboard
+
+# ---- Combine ----------------------------------------------------------------
+dashboard <- (p_volume | p_cancel) / (p_lead | p_adr) +
+  plot_annotation(
+    title = "Monthly Dashboard — Hotel Bookings (Jul 2015 – Aug 2017)",
+    theme = theme(plot.title = element_text(face = "bold", size = 15,
+                                            hjust = 0.5))
+  )
+
+dashboard
+ggsave("figures/hotel_monthly_dashboard.png", dashboard,
+       width = 13, height = 8.5, dpi = 300, bg = "white")
+
+```
+
+Bookings and cancellations both follow a clear seasonal pattern. Once volumes are averaged per year, demand rises steadily from January (about 3,000 bookings a month) to a peak in May (about 5,900). It dips in July and August, recovers to a second peak in October (about 5,600), and then falls sharply in November and December (about 3,400).
+
+Cancellation rates follow a similar pattern. They are lowest in winter (30.5% in January, 31.3% in November), jump to 40–42% from April to June, and stay high through October (37–39%). In general, busier months have more cancellations.
+
+Lead time shows the strongest seasonal swing. Guests book about 45 days ahead for January arrivals, compared with about 135 days for July and September arrivals. The rise in lead time from spring onwards matches the rise in cancellations, which fits the expectation that bookings made further ahead are more likely to be canceled. The match isn't exact, though: lead time keeps rising into summer, while cancellations peak in June.
+
+Average daily rate climbs from about €68 in January to a peak of about €140 in August. That makes August the most expensive month even though average volume dips in mid-summer, which points to peak-season pricing rather than demand alone driving rates.
+
+Overall, seasonality appears to shape cancellations partly through booking behavior, since high-season stays are booked much earlier. Lead time is a strong candidate to examine alongside deposit type, market segment and hotel type in the next stage of the analysis.
+
+## Weather Conditions and Cancellations
+
+Weather on the arrival date was matched to each booking (Lisbon for the City Hotel, Faro for the Resort Hotel). Because guests may book or cancel long before arrival, these results show associations, not causal effects.
+
+```{r weather and cncl}
+weather_eda <- analysis_data %>%
+  filter(!is.na(temperature), !is.na(precipitation), !is.na(wind_speed)) %>%
+  mutate(
+    temp_band = cut(
+      temperature,
+      breaks = c(-Inf, 10, 15, 20, 25, Inf),
+      labels = c("<10°C", "10–15°C", "15–20°C", "20–25°C", "25°C+"),
+      right  = FALSE
+    ),
+    rain_band = factor(
+      case_when(
+        precipitation == 0 ~ "Dry (0 mm)",
+        precipitation <  5 ~ "Light rain (<5 mm)",
+        TRUE               ~ "Heavy rain (5+ mm)"
+      ),
+      levels = c("Dry (0 mm)", "Light rain (<5 mm)", "Heavy rain (5+ mm)")
+    ),
+    wind_band = cut(
+      wind_speed,
+      breaks = c(-Inf, 15, 25, 35, Inf),
+      labels = c("<15 km/h", "15–25 km/h", "25–35 km/h", "35+ km/h"),
+      right  = FALSE
+    )
+  )
+
+# How many bookings have weather data?
+cat("Bookings with weather data:", nrow(weather_eda),
+    "of", nrow(analysis_data), "\n")
+
+# Summary of weather on arrival days
+weather_eda %>%
+  group_by(weather_location) %>%
+  summarise(
+    mean_temp     = mean(temperature),
+    pct_rain_days = mean(precipitation > 0) * 100,
+    mean_wind     = mean(wind_speed),
+    .groups = "drop"
+  )
+```
+
+### Cancellation rates by weather band
+
+```{r weather rates}
+# Helper: cancellation rate by one weather variable
+weather_rate <- function(data, var, label) {
+  data %>%
+    group_by(category = {{ var }}) %>%
+    summarise(
+      bookings          = n(),
+      cancellation_rate = mean(is_canceled) * 100,
+      .groups = "drop"
+    ) %>%
+    mutate(category = as.character(category), weather_factor = label)
+}
+
+weather_summary <- bind_rows(
+  weather_rate(weather_eda, temp_band, "Temperature on Arrival"),
+  weather_rate(weather_eda, rain_band, "Precipitation on Arrival"),
+  weather_rate(weather_eda, wind_band, "Maximum Wind Speed on Arrival")
+) %>%
+  mutate(
+    category       = factor(category, levels = unique(category)),
+    weather_factor = factor(weather_factor, levels = unique(weather_factor))
+  )
+
+print(weather_summary)
+
+overall_rate <- mean(weather_eda$is_canceled) * 100
+
+ggplot(weather_summary, aes(category, cancellation_rate)) +
+  geom_col(fill = "#0EA5E9", width = 0.7) +
+  geom_hline(yintercept = overall_rate, linetype = "dashed", colour = "grey30") +
+  geom_text(
+    aes(label = sprintf("%.1f%%\nn=%s", cancellation_rate, comma(bookings))),
+    vjust = -0.3, size = 3
+  ) +
+  facet_wrap(~ weather_factor, scales = "free_x", ncol = 2) +
+  scale_y_continuous(
+    labels = label_number(suffix = "%"),
+    expand = expansion(mult = c(0, 0.35))
+  ) +
+  coord_cartesian(clip = "off") +
+  labs(
+    title    = "Cancellation Rates by Weather Conditions on Arrival",
+    subtitle = sprintf("Dashed line = overall cancellation rate (%.1f%%)", overall_rate),
+    x = NULL, y = "Cancellation Rate (%)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title  = element_text(face = "bold"),
+    strip.text  = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 30, hjust = 1)
+  )
+```
+
+The chart compares cancellation rates across temperature, precipitation and wind-speed bands on the arrival date, against the overall rate of 37.1% (dashed line). In general, weather shows only a weak relationship with cancellation.
+
+Temperature. Rates stay between about 34% and 39% across most bands, with no consistent trend. The coldest days (below 10°C) have the highest rate, at about 42%, but they account for only 2,651 bookings, so the estimate is less reliable. Mild days (10–15°C) have the lowest rate (34.3%).
+
+Precipitation. Rain makes almost no difference. Cancellation rises from 36.7% on dry days to 38.0% with light rain and 38.2% with heavy rain, a gap of only 1.5 percentage points.
+
+Wind speed. Rates are close to the average for most bands. The windiest days (35+ km/h) have the lowest rate (32.1%), the opposite of what you might expect, but this group is also relatively small (6,584 bookings).
+
+Overall, weather bands vary by only a few percentage points, compared with a range of 9.6% to 57.0% across lead-time bands. Weather is also tied to season, and many cancellations happen long before guests could know the arrival-day weather. These patterns should therefore be read as weak associations, not causal effects.
+
+### Is temperature just a proxy for season?
+
+Temperature is strongly tied to season, so any temperature pattern may simply reflect seasonal booking behavior. Comparing temperature bands *within* each season helps separate the two.
+
+```{r weather by season}
+temp_season <- weather_eda %>%
+  group_by(season, temp_band) %>%
+  summarise(
+    bookings          = n(),
+    cancellation_rate = mean(is_canceled) * 100,
+    .groups = "drop"
+  ) %>%
+  filter(bookings >= 100)   # drop sparse combinations
+
+ggplot(temp_season,
+       aes(temp_band, cancellation_rate, colour = season, group = season)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  scale_colour_manual(values = c(Winter = "#3B82F6", Spring = "#22C55E",
+                                 Summer = "#F97316", Autumn = "#A16207")) +
+  scale_y_continuous(labels = label_number(suffix = "%")) +
+  labs(
+    title    = "Cancellation Rate by Temperature, Within Each Season",
+    subtitle = "Combinations with fewer than 100 bookings omitted",
+    x = "Temperature on Arrival", y = "Cancellation Rate (%)", colour = "Season"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Comparing temperature bands within each season shows no consistent temperature effect. Cancellation rates fall as temperature rises in winter (from 42.8% below 10°C to 26.6% at 15–20°C) and in summer (from 41.7% at 15–20°C to 35.1% at 25°C and above), rise in spring (from 34.9% to 41.2%), and stay within a narrow range in autumn (33.3% to 38.0%). Because the direction changes from season to season, the apparent temperature pattern in the overall weather chart largely reflects seasonal and other differences, such as the mix of City and Resort Hotel bookings, rather than temperature itself. Two combinations rest on relatively small groups (spring below 10°C, n = 335; autumn at 25°C and above, n = 719), so those estimates should be interpreted with caution.
+
+### Chi-square test: rain and cancellation
+
+```{r rain chi}
+rain_table <- table(
+  weather_eda$rain_band,
+  factor(weather_eda$is_canceled, levels = c(0, 1),
+         labels = c("Not Canceled", "Canceled"))
+)
+
+rain_table
+prop.table(rain_table, margin = 1) * 100
+
+rain_chi <- chisq.test(rain_table)
+rain_chi
+
+# Cramér's V (helper function; named so it isn't overwritten later)
+cramers_v_fn <- function(chi, tbl) {
+  sqrt(as.numeric(chi$statistic) /
+         (sum(tbl) * (min(dim(tbl)) - 1)))
+}
+
+cat("Cramér's V (rain):", round(cramers_v_fn(rain_chi, rain_table), 3), "\n")
+```
+
+### Logistic regression: weather adjusted for hotel, season and lead time
+
+```{r weather model}
+model_data <- weather_eda %>%
+  mutate(
+    temp_5        = temperature / 5,        # per 5°C
+    rainy         = as.integer(precipitation > 0),
+    wind_10       = wind_speed / 10,        # per 10 km/h
+    lead_time_100 = lead_time / 100,        # per 100 days
+    hotel         = factor(hotel),
+    season        = relevel(factor(season), ref = "Winter")
+  )
+
+weather_model <- glm(
+  is_canceled ~ temp_5 + rainy + wind_10 + hotel + season + lead_time_100,
+  family = binomial,
+  data   = model_data
+)
+
+# Odds ratios with 95% Wald confidence intervals
+or_table <- tidy(weather_model) %>%
+  filter(term != "(Intercept)") %>%
+   mutate(
+    odds_ratio = exp(estimate),
+    ci_low     = exp(estimate - 1.96 * std.error),
+    ci_high    = exp(estimate + 1.96 * std.error),
+    p_value    = format.pval(p.value, digits = 3, eps = 0.001),
+    term = dplyr::recode(term,
+      temp_5              = "Temperature (+5°C)",
+      rainy               = "Rain on arrival day",
+      wind_10             = "Wind speed (+10 km/h)",
+      `hotelResort Hotel` = "Resort Hotel (vs City)",
+      seasonSpring        = "Spring (vs Winter)",
+      seasonSummer        = "Summer (vs Winter)",
+      seasonAutumn        = "Autumn (vs Winter)",
+      lead_time_100       = "Lead time (+100 days)"
+    )
+  ) %>%
+  select(term, odds_ratio, ci_low, ci_high, p_value)
+
+or_table %>% mutate(across(odds_ratio:ci_high, ~ round(.x, 3)))
+
+# Forest plot
+ggplot(or_table, aes(odds_ratio, reorder(term, odds_ratio))) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  geom_errorbar(aes(xmin = ci_low, xmax = ci_high), width = 0.2) +
+  geom_point(size = 2.5, colour = "#0EA5E9") +
+  scale_x_log10() +
+  labs(
+    title    = "Adjusted Odds Ratios for Cancellation",
+    subtitle = "Logistic regression; values above 1 indicate higher cancellation odds",
+    x = "Odds Ratio (log scale)", y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### Interpretation of weather results
+
+Cancellation rates varied by about 8 percentage points across temperature bands (34.3% to about 42%), 1.5 points across precipitation levels (36.7% to 38.2%) and 6.6 points across wind-speed bands (32.1% to 38.7%). The chi-square test of rain and cancellation was statistically significant (χ² = **\[X\]**, p \< 0.001), but Cramér's V of about 0.01 indicates a negligible association: with nearly 120,000 bookings, even a 1.5-point difference is statistically detectable without being practically meaningful.
+
+After adjusting for hotel type, season and lead time in the logistic regression, a 5°C increase in temperature was associated with **\[X\]** times the odds of cancellation (95% CI **\[X–X\]**), rain on the arrival day with **\[X\]** times the odds, and a 10 km/h increase in wind speed with **\[X\]** times the odds. By comparison, each additional 100 days of lead time multiplied the odds by **\[X\]**. Weather effects are therefore much smaller than the booking-related factors, suggesting that cancellation behavior is driven mainly by how and when bookings are made rather than by conditions on the arrival day.
+
+# STATISTICAL ANALYSIS
+
+The weather section above used a chi-square test and a logistic regression to assess weather. This section applies a Chi-Square Test of Independence to one of the main booking characteristics, hotel type. This test was chosen because it:
+
+1.  directly examines the relationship between two categorical variables, and
+2.  complements the exploratory data analysis by testing whether an observed difference is statistically significant.
+
+**Hypotheses**
+
+- Null hypothesis (H₀): Hotel booking cancellation is independent of hotel type.
+- Alternative hypothesis (H₁): Hotel booking cancellation is associated with hotel type.
+
+Statistical significance is assessed at the 0.05 level, and Cramér's V is used to measure the strength of the association.
+
+### Chi-square Test
+
+```{r chi}
+# Check required variables
+
+required_vars <- c("hotel", "is_canceled")
+
+missing_vars <- setdiff(required_vars, names(cleaned))
+
+if (length(missing_vars) > 0) {
+  stop(paste("Missing variables:", paste(missing_vars, collapse = ", ")))
+}
+
+# Prepare data for chi-square analysis
+chi_data <- cleaned %>%
+  select(hotel, is_canceled) %>%
+  filter(
+    !is.na(hotel),
+    !is.na(is_canceled)
+  ) %>%
+  mutate(
+    hotel = factor(hotel),
+    cancellation_status = factor(
+      is_canceled,
+      levels = c(0, 1),
+      labels = c("Not Canceled", "Canceled")
+    )
+  )
+
+
+```
+
+### Create contingency table
+
+```{r contigency tbl}
+# Frequency table
+chi_table <- table(
+  chi_data$hotel,
+  chi_data$cancellation_status
+)
+
+# Display frequency table
+chi_table
+
+# Calculate row percentages
+prop.table(chi_table, margin = 1) * 100
+
+```
+
+### Chi-Square test
+
+```{r chi test}
+
+chi_result <- chisq.test(chi_table)
+
+# Display results
+chi_result
+
+# Expected frequencies
+chi_result$expected
+
+```
+
+### Calculate Cramér's V (effect size)
+
+Cramer's V measures the strength of the association between hotel type and cancellation status.
+
+```{r cramers v}
+
+# Calculate Cramer's V
+chi_square <- as.numeric(chi_result$statistic)
+
+n <- sum(chi_table)
+
+min_dimension <- min(
+  nrow(chi_table) - 1,
+  ncol(chi_table) - 1
+)
+
+cramers_v <- sqrt(
+  chi_square / (n * min_dimension)
+)
+
+cat("Cramer's V:", round(cramers_v, 3))
+
+```
+
+### Visualize the results
+
+```{r chi results}
+
+library(ggplot2)
+
+chi_data %>%
+  count(hotel, cancellation_status) %>%
+  group_by(hotel) %>%
+  mutate(
+    percentage = n / sum(n)
+  ) %>%
+  ggplot(
+    aes(
+      x = hotel,
+      y = percentage,
+      fill = cancellation_status
+    )
+  ) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(
+      label = percent(percentage, accuracy = 0.1)
+    ),
+    position = position_stack(vjust = 0.5),
+    color = "white",
+    fontface = "bold",
+    size = 4
+  ) +
+  scale_y_continuous(
+    labels = percent_format()
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Not Canceled" = "purple",
+      "Canceled" = "limegreen"
+    )
+  ) +
+  labs(
+    title = "Booking Cancellation by Hotel Type",
+    subtitle = "Proportion of canceled and non-canceled bookings",
+    x = "Hotel Type",
+    y = "Percentage of Bookings",
+    fill = "Booking Status"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom"
+  )
+
+```
+
+### Interpretation
+
+The chi-square test was statistically significant (p \< 0.001), so we reject H₀: cancellation status is associated with hotel type. City Hotel bookings were canceled more often (41.8%) than Resort Hotel bookings (27.8%). However, Cramér's V = 0.137 indicates a weak association. With nearly 120,000 bookings, even modest differences reach statistical significance, so the effect size is the more informative measure of practical importance. All expected cell frequencies are far above 5, so the chi-square approximation is appropriate.
+
+# CONCLUSION
+
+This project examined how lead time, hotel type, market segment, deposit type, seasonality and weather conditions relate to hotel booking cancellations, using more than 119,000 bookings from two Portuguese hotels (July 2015 – August 2017) combined with historical weather data from Open-Meteo.
+
+Cancellations are common: 37.1% of all bookings were canceled. Among the factors examined, deposit type and lead time showed the strongest associations with cancellation. Bookings made more than 180 days in advance were canceled 57.0% of the time, compared with 9.6% of bookings made within a week, so the further ahead a stay is booked, the more likely it is to fall through. Non-refundable deposits had a cancellation rate of 99.4%. This counterintuitive result is a known feature of this dataset and likely reflects how certain group or agency bookings were recorded rather than genuine guest behavior, so it should be interpreted with caution. Market segment also showed substantial variation in cancellation rates.
+
+Hotel type had a smaller but statistically significant effect. City Hotel bookings were canceled more often than Resort Hotel bookings (41.8% vs. 27.8%), and the chi-square test confirmed the association (p \< 0.001). However, Cramér's V of 0.137 indicates that the relationship is weak in practical terms.
+
+Seasonality plays a moderate role. Monthly cancellation rates ranged from about 31% in winter to over 40% in spring and early summer, and the seasonal pattern closely tracked lead time: high-season stays were booked much further ahead, and average daily rates peaked in August. This suggests that seasonality affects cancellations partly through when and how guests book, rather than only through the time of year itself.
+
+Weather on the arrival date showed the weakest relationship of all the factors studied. Cancellation rates varied by only a few percentage points across temperature, rainfall and wind-speed bands; the association with rain was statistically significant but negligible in size; and after adjusting for hotel type, season and lead time, the weather effects in the logistic regression remained small compared with lead time.
+
+Several limitations apply. The data come from only two hotels in one country, so the findings may not generalize. Weather was measured at a single representative location per hotel and on the arrival date, which is not what guests knew when they booked or canceled, so weather relationships are associations rather than causal effects. Public holiday data were integrated but not analyzed. Finally, apart from the weather model, the analyses are bivariate, so they cannot fully separate overlapping effects; for example, City Hotel bookings may cancel more partly because they differ in lead time or market segment.
+
+Future work should extend the logistic regression to include deposit type and market segment alongside the other predictors, to estimate each factor's independent contribution to cancellation risk. For hotel managers, the current results already suggest practical levers: closer monitoring of long-lead-time bookings, deposit and cancellation policies tailored by market segment, and overbooking strategies adjusted for the higher-cancellation spring and summer months. Weather on the arrival day, by contrast, is unlikely to be a useful basis for planning.
